@@ -79,6 +79,18 @@ internal object AutoSyncBubbleToasts {
         _current.update { if (it?.id == id) null else it }
     }
 
+    /** Clears an active working bubble (e.g. when a run is cancelled or handed off without a result). */
+    fun dismissWorking() {
+        _current.update { previous ->
+            if (previous != null && previous.kind == AutoSyncBubbleKind.Working) {
+                leavingSession = previous.session
+                null
+            } else {
+                previous
+            }
+        }
+    }
+
     fun attachHost() {
         hosts.update { it + 1 }
     }

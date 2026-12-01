@@ -104,4 +104,38 @@ class AutoSyncHttpIndexTest {
         assertTrue(truncated.body.endsWith("\n...[truncated]"))
         assertEquals(text.take(10), truncated.body.removeSuffix("\n...[truncated]"))
     }
+
+    @Test
+    fun `early stop fast delay preflight terminates after strong delay match`() {
+        val baseCues = (0 until 120).map { i ->
+            val start = 10_000L + i * 2_700L + ((i * 533L) % 900L)
+            com.nuvio.app.features.player.SubtitleSyncCue(start, start + 1_400L, "line $i")
+        }
+        val targetCues = baseCues.map { cue ->
+            cue.copy(startTimeMs = cue.startTimeMs + 1_500L, endTimeMs = cue.endTimeMs + 1_500L)
+        }
+        val refs = (0 until 8).map { idx ->
+            ReferenceTrack(
+                key = "ref-$idx",
+                language = "en",
+                cues = baseCues.map { cue ->
+                    cue.copy(startTimeMs = cue.startTimeMs + idx * 50L, endTimeMs = cue.endTimeMs + idx * 50L)
+                },
+                label = "Track $idx",
+                selectionFlags = 0,
+                roleFlags = 0,
+                generation = -1L,
+            )
+        }
+        val cache = mutableMapOf<String, AutoSyncTimelineRetimer.PreparedActivity?>()
+        val result = AutoSyncDelayPreflight.evaluate(
+            referenceTracks = refs,
+            target = targetCues,
+            referenceActivityCache = cache,
+            earlyStopFastDelay = true,
+            maxUnmatchedReferences = 4,
+        )
+        assertNotNull(result.best)
+        assertTrue(result.evidenceByReferenceKey.size < refs.size, "Expected early stop before scanning all ${refs.size} tracks, scanned ${result.evidenceByReferenceKey.size}")
+    }
 }

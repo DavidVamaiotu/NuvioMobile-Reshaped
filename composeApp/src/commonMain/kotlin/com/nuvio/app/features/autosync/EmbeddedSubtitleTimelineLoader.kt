@@ -112,7 +112,9 @@ internal object EmbeddedSubtitleTimelineLoader {
         sourceUrl: String,
         sourceHeaders: Map<String, String> = emptyMap(),
     ) {
-        scope.launch { load(sourceUrl, sourceHeaders) }
+        scope.launch {
+            load(sourceUrl, sourceHeaders)?.let { AutomaticSubtitleSync.warmIndexedReferences(it) }
+        }
     }
 
     suspend fun load(
@@ -308,7 +310,7 @@ internal object EmbeddedSubtitleTimelineLoader {
                 }
                 return null
             }
-        val subtitleTracks = (
+        val tracksElement =
             extractElementFromInitialProbe(
                 initialBytes = initialMetadata.initialBytes,
                 absolutePosition = tracksPosition,
@@ -322,7 +324,14 @@ internal object EmbeddedSubtitleTimelineLoader {
                 maxElementBytes = MAX_TRACKS_BYTES,
                 stats = stats,
             )
-            )?.let(::parseSubtitleTracks).orEmpty()
+        if (tracksElement == null) {
+            AutoSyncDebugLog.warn {
+                "MKV index reject reason=tracks-fetch-failed tracksPosition=$tracksPosition " +
+                    "requests=${stats.requests} bytes=${stats.bytesDownloaded}"
+            }
+            return null
+        }
+        val subtitleTracks = parseSubtitleTracks(tracksElement)
         if (subtitleTracks.isEmpty()) {
             AutoSyncDebugLog.warn {
                 "MKV index reject reason=no-subtitle-tracks tracksPosition=$tracksPosition " +
@@ -364,6 +373,7 @@ internal object EmbeddedSubtitleTimelineLoader {
                     expectedId = ID_CUES,
                     maxElementBytes = MAX_CUES_BYTES,
                     stats = stats,
+                    totalLength = initialMetadata.totalLength,
                 )
                 )?.let { cuesBytes ->
                 parseSubtitleCueTimelines(
@@ -757,25 +767,30 @@ internal object EmbeddedSubtitleTimelineLoader {
         val start = max(0L, fileLength - TAIL_PROBE_BYTES)
         if (start == 0L) return null
         val tailLength = (fileLength - start).coerceAtMost(TAIL_PROBE_BYTES.toLong()).toInt()
-        val candidates = fetchRange(
+        val tail = fetchRange(
             sourceUrl = sourceUrl,
             sourceHeaders = sourceHeaders,
             start = start,
             length = tailLength,
             requirePartialContent = true,
             stats = stats,
-        )?.let { tail ->
-            findElementIdOffsets(tail.bytes, ID_CUES).asReversed()
-        } ?: return null
+        ) ?: return null
+        val candidates = findElementIdOffsets(tail.bytes, ID_CUES).asReversed()
         for (relativeOffset in candidates) {
             val absolute = start + relativeOffset
-            val cuesBytes = fetchElementAt(
+            val cuesBytes = extractElementFromInitialProbe(
+                initialBytes = tail.bytes,
+                absolutePosition = relativeOffset.toLong(),
+                expectedId = ID_CUES,
+                maxElementBytes = MAX_CUES_BYTES,
+            ) ?: fetchElementAt(
                 sourceUrl = sourceUrl,
                 sourceHeaders = sourceHeaders,
                 absolutePosition = absolute,
                 expectedId = ID_CUES,
                 maxElementBytes = MAX_CUES_BYTES,
                 stats = stats,
+                totalLength = fileLength,
             ) ?: continue
             val parsed = parseSubtitleCueTimelines(
                 cuesElement = cuesBytes,
@@ -1185,8 +1200,36 @@ internal object EmbeddedSubtitleTimelineLoader {
         expectedId: Long,
         maxElementBytes: Int,
         stats: RangeStats,
+        totalLength: Long? = null,
     ): ByteArray? {
         if (absolutePosition < 0L) return null
+        // Trailing Cues typically sit at the end of the file: read the remaining tail in one range
+        // request instead of paying a separate 64-byte header probe roundtrip.
+        if (expectedId == ID_CUES && totalLength != null && absolutePosition < totalLength) {
+            val remaining = totalLength - absolutePosition
+            if (remaining in HEADER_PROBE_BYTES.toLong()..maxElementBytes.toLong() &&
+                remaining <= stats.remainingByteBudget()
+            ) {
+                val tailSlice = fetchRange(
+                    sourceUrl = sourceUrl,
+                    sourceHeaders = sourceHeaders,
+                    start = absolutePosition,
+                    length = remaining.toInt(),
+                    requirePartialContent = absolutePosition > 0L,
+                    stats = stats,
+                )
+                if (tailSlice != null) {
+                    extractElementFromInitialProbe(
+                        initialBytes = tailSlice.bytes,
+                        absolutePosition = 0L,
+                        expectedId = expectedId,
+                        maxElementBytes = maxElementBytes,
+                    )?.let { return it }
+                    val header = readElement(tailSlice.bytes, 0, tailSlice.bytes.size)
+                    if (header == null || header.id != expectedId || header.size == null) return null
+                }
+            }
+        }
         val headerProbe = fetchRange(
             sourceUrl = sourceUrl,
             sourceHeaders = sourceHeaders,

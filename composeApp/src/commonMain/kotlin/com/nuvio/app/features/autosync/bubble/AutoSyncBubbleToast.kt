@@ -146,6 +146,8 @@ internal fun BoxScope.AutoSyncBubbleToastHost(controlsVisible: Boolean) {
 private fun AutoSyncBubble(message: AutoSyncBubbleMessage, modifier: Modifier) {
     val kind = message.kind
     val kindState = rememberUpdatedState(kind)
+    val latestId by rememberUpdatedState(message.id)
+    val latestSession by rememberUpdatedState(message.session)
     val scope = rememberCoroutineScope()
 
     val appear = remember { Animatable(0f) }
@@ -169,13 +171,13 @@ private fun AutoSyncBubble(message: AutoSyncBubbleMessage, modifier: Modifier) {
     fun dismiss() {
         if (leaving) return
         leaving = true
-        AutoSyncBubbleToasts.leaving(message.session)
+        AutoSyncBubbleToasts.leaving(latestSession)
         scope.launch {
             cardOpen = false
             labelVisible = false
             delay(240)
             leave.animateTo(1f, tween(340, easing = FastOutSlowInEasing))
-            AutoSyncBubbleToasts.finished(message.id)
+            AutoSyncBubbleToasts.finished(latestId)
         }
     }
 
@@ -208,8 +210,9 @@ private fun AutoSyncBubble(message: AutoSyncBubbleMessage, modifier: Modifier) {
                 labelVisible = false
                 delay(380)
                 leaving = true
+                AutoSyncBubbleToasts.leaving(latestSession)
                 melt.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
-                AutoSyncBubbleToasts.finished(message.id)
+                AutoSyncBubbleToasts.finished(latestId)
             }
             AutoSyncBubbleKind.Failure -> {
                 labelVisible = true

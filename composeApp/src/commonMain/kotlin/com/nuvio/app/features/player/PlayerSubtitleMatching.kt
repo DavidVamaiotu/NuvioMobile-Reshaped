@@ -57,16 +57,22 @@ internal object SubtitleLanguageMatching {
         "ell" to "el",
         "gre" to "el",
         "heb" to "he",
+        "iw" to "he",
         "tha" to "th",
         "vie" to "vi",
         "ind" to "id",
+        "in" to "id",
         "msa" to "ms",
         "may" to "ms",
+        "zsm" to "ms",
+        "zlm" to "ms",
         "ces" to "cs",
         "cze" to "cs",
         "hun" to "hu",
         "ron" to "ro",
         "rum" to "ro",
+        "mol" to "ro",
+        "mo" to "ro",
         "ukr" to "uk",
         "bul" to "bg",
         "hrv" to "hr",
@@ -110,6 +116,8 @@ internal object SubtitleLanguageMatching {
         "urd" to "ur",
         "fas" to "fa",
         "per" to "fa",
+        "pes" to "fa",
+        "ji" to "yi",
         "amh" to "am",
         "swa" to "sw",
         "zul" to "zu",
@@ -215,6 +223,15 @@ internal object SubtitleLanguageMatching {
         "zu" to "zulu",
     )
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    // Reverse lookup from English language display name ("malay", "arabic", "korean", ...) to canonical ISO code.
+    private val LANGUAGE_CODE_BY_NAME: Map<String, String> = buildMap {
+        for ((code, name) in LANGUAGE_NAMES) {
+            if ('-' !in code && name !in this) put(name, code)
+        }
+    }
+
     fun normalizeLanguageCode(lang: String): String {
         val code = lang.trim().lowercase()
         if (code.isBlank()) return ""
@@ -224,7 +241,7 @@ internal object SubtitleLanguageMatching {
             .replace('-', ' ')
             .replace('.', ' ')
             .replace('/', ' ')
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
 
         fun containsAny(vararg values: String): Boolean = values.any { value ->
@@ -264,11 +281,14 @@ internal object SubtitleLanguageMatching {
         if (containsAny("bahasa indonesia", "indonesian", "indonesia")) {
             return "id"
         }
-        if (containsAny("bahasa malaysia", "bahasa melayu", "malaysian")) {
+        if (containsAny("bahasa malaysia", "bahasa melayu", "malaysian", "melayu")) {
             return "ms"
         }
 
-        return LANGUAGE_OVERRIDES[code] ?: normalizedCode
+        return LANGUAGE_OVERRIDES[code]
+            ?: LANGUAGE_OVERRIDES[normalizedCode]
+            ?: LANGUAGE_CODE_BY_NAME[tokenized]
+            ?: normalizedCode
     }
 
     fun matchesLanguageCode(language: String?, target: String): Boolean {

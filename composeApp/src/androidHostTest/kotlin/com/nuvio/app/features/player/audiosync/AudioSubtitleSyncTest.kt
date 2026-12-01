@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player.audiosync
 
+import com.nuvio.app.features.player.SubtitleLanguageMatching
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.abs
@@ -71,9 +72,45 @@ class AudioSubtitleSyncTest {
     fun soundEffectAndLyricCuesAreIgnored() {
         assertTrue(SubtitleSpeechTrack.isDialogue("Where were you?"))
         assertTrue(SubtitleSpeechTrack.isDialogue("JOHN: Where were you?"))
+        assertTrue(SubtitleSpeechTrack.isDialogue("<i>JOHN:</i> Where were you?"))
+        assertTrue(SubtitleSpeechTrack.isDialogue("Hello!\n♪ la la la ♪"))
+        assertTrue(SubtitleSpeechTrack.isDialogue("Hello!\nla la la ♪"))
         assertFalse(SubtitleSpeechTrack.isDialogue("[door slams]"))
         assertFalse(SubtitleSpeechTrack.isDialogue("(thunder rumbling)"))
         assertFalse(SubtitleSpeechTrack.isDialogue("♪ la la la ♪"))
+        assertFalse(SubtitleSpeechTrack.isDialogue("<i>[door slams]</i>"))
+        assertFalse(SubtitleSpeechTrack.isDialogue("<i> ♪ Vampirina ♪</i>"))
+        assertFalse(SubtitleSpeechTrack.isDialogue("<i> ♪ We were normal vampires</i>\n<i> in Transylvania ♪</i>"))
+        assertFalse(SubtitleSpeechTrack.isDialogue("♪ Line 1\nLine 2\nLine 3 ♪"))
+    }
+
+    @Test
+    fun allLanguageAliasesNormalizeConsistentlyForAutoSyncAndAudioSync() {
+        val malayVariants = listOf("ms", "msa", "may", "zsm", "zlm", "Malay", "Bahasa Melayu", "Bahasa Malaysia", "Malaysian")
+        for (variant in malayVariants) {
+            assertEquals("ms", SubtitleLanguageMatching.normalizeLanguageCode(variant), "normalize($variant)")
+            assertTrue(SubtitleLanguageMatching.matchesLanguageCode(variant, "ms"), "matches($variant, ms)")
+            assertEquals("msa", SubtitleCandidatePool.languageKey(variant), "languageKey($variant)")
+        }
+
+        val multiLanguageCases = listOf(
+            Triple(listOf("id", "ind", "in", "Indonesian", "Bahasa Indonesia"), "id", "ind"),
+            Triple(listOf("en", "eng", "English"), "en", "eng"),
+            Triple(listOf("ar", "ara", "Arabic"), "ar", "ara"),
+            Triple(listOf("ko", "kor", "Korean"), "ko", "kor"),
+            Triple(listOf("ja", "jpn", "Japanese"), "ja", "jpn"),
+            Triple(listOf("he", "heb", "iw", "Hebrew"), "he", "heb"),
+            Triple(listOf("ro", "ron", "rum", "mol", "Romanian"), "ro", "ron"),
+            Triple(listOf("fa", "fas", "per", "pes", "Persian"), "fa", "fas"),
+            Triple(listOf("fr", "fra", "fre", "French"), "fr", "fra"),
+        )
+        for ((variants, expectedIso1, expectedIso3) in multiLanguageCases) {
+            for (variant in variants) {
+                assertEquals(expectedIso1, SubtitleLanguageMatching.normalizeLanguageCode(variant), "normalize($variant)")
+                assertTrue(SubtitleLanguageMatching.matchesLanguageCode(variant, expectedIso1), "matches($variant, $expectedIso1)")
+                assertEquals(expectedIso3, SubtitleCandidatePool.languageKey(variant), "languageKey($variant)")
+            }
+        }
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.nuvio.app.features.autosync
 
 import android.content.Context
 import com.nuvio.app.features.autosync.bubble.AutoSyncBubbleKind
+import com.nuvio.app.features.autosync.bubble.dismissAutoSyncWorkingMessage
 import com.nuvio.app.features.autosync.bubble.showAutoSyncMessage
 import com.nuvio.app.features.reshaped.livetv.LiveTvPlaybackRegistry
 import androidx.compose.runtime.Composable
@@ -69,6 +70,10 @@ private class AndroidAutoSyncMpvPlatform(private val context: Context, private v
 
     override fun showMessage(text: String) {
         showAutoSyncMessage(context, AutoSyncBubbleKind.Failure, text)
+    }
+
+    override fun dismissWorking() {
+        dismissAutoSyncWorkingMessage()
     }
 }
 

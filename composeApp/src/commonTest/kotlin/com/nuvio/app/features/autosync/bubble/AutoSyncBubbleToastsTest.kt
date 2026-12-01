@@ -97,4 +97,35 @@ class AutoSyncBubbleToastsTest {
             AutoSyncBubbleToasts.setEnabled(false)
         }
     }
+
+    @Test
+    fun dismissWorkingClearsWorkingBubbleWithoutAffectingResultBubbles() {
+        AutoSyncBubbleToasts.installPersistence(load = { true }, save = {})
+        AutoSyncBubbleToasts.attachHost()
+        try {
+            assertTrue(AutoSyncBubbleToasts.post(AutoSyncBubbleKind.Working, "Auto Sync • Analyzing…"))
+            val firstWorking = AutoSyncBubbleToasts.current.value!!
+            AutoSyncBubbleToasts.dismissWorking()
+            assertNull(AutoSyncBubbleToasts.current.value)
+
+            // A later working bubble starts a clean session.
+            assertTrue(AutoSyncBubbleToasts.post(AutoSyncBubbleKind.Working, "Auto Sync • Analyzing…"))
+            val nextWorking = AutoSyncBubbleToasts.current.value!!
+            assertTrue(nextWorking.session != firstWorking.session)
+
+            // Success and Failure result bubbles are never wiped by dismissWorking().
+            assertTrue(AutoSyncBubbleToasts.post(AutoSyncBubbleKind.Success, "Auto Sync • Subtitles synced"))
+            val success = AutoSyncBubbleToasts.current.value!!
+            AutoSyncBubbleToasts.dismissWorking()
+            assertEquals(success, AutoSyncBubbleToasts.current.value)
+
+            assertTrue(AutoSyncBubbleToasts.post(AutoSyncBubbleKind.Failure, "Auto Sync • Could not sync"))
+            val failure = AutoSyncBubbleToasts.current.value!!
+            AutoSyncBubbleToasts.dismissWorking()
+            assertEquals(failure, AutoSyncBubbleToasts.current.value)
+        } finally {
+            AutoSyncBubbleToasts.detachHost()
+            AutoSyncBubbleToasts.setEnabled(false)
+        }
+    }
 }
