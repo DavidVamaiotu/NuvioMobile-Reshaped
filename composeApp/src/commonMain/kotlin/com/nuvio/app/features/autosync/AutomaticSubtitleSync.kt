@@ -64,6 +64,8 @@ internal object AutomaticSubtitleSync {
     private const val CHEAP_TARGET_SAMPLE_CUES = 32
     private const val CHEAP_REFERENCE_OFFSET_CANDIDATES = 4
     private const val CHEAP_REFERENCE_MATCH_TOLERANCE_MS = 1_800L
+    private const val MAX_UNMATCHED_PREFLIGHT_REFERENCES = 4
+    private val cueWhitespaceRegex = Regex("\\s+")
 
     private const val FALLBACK_CANDIDATE_POLL_MS = 250L
     private const val FALLBACK_CANDIDATE_WAIT_MS = 10_000L
@@ -88,6 +90,143 @@ internal object AutomaticSubtitleSync {
     private val parsedSubtitleCache =
         AutoSyncLruCache<ParsedSubtitleCacheKey, CachedParsedSubtitle>(MAX_PARSED_SUBTITLE_CACHE_ENTRIES)
     private val referenceActivityLock = SynchronizedObject()
+
+    private val preparedIndexedRefLock = SynchronizedObject()
+    private val preparedIndexedRefCache = ArrayList<PreparedIndexedRefEntry>(2)
+    private val preparedIndexedRefInFlight =
+        ArrayList<Pair<IndexedEmbeddedTimeline, kotlinx.coroutines.CompletableDeferred<PreparedIndexedReferences>>>(2)
+
+    private class PreparedIndexedRefEntry(
+        val timeline: IndexedEmbeddedTimeline,
+        val prepared: PreparedIndexedReferences,
+    )
+
+    private data class PreparedIndexedReferences(
+        val referenceTracks: List<ReferenceTrack>,
+        val forcedFallbackTracks: List<ReferenceTrack>,
+        val rawCatalogTracks: List<ReferenceTrack>,
+        val activityCache: MutableMap<String, AutoSyncTimelineRetimer.PreparedActivity?>,
+    )
+
+    /** Pre-warms indexed reference activities, outlier filtering, and deduplication on prefetch. */
+    internal suspend fun warmIndexedReferences(indexedTimeline: IndexedEmbeddedTimeline) {
+        if (indexedTimeline.tracks.isEmpty()) return
+        prepareIndexedReferences(indexedTimeline)
+    }
+
+    private suspend fun prepareIndexedReferences(
+        indexedTimeline: IndexedEmbeddedTimeline,
+    ): PreparedIndexedReferences {
+        val owned = kotlinx.coroutines.CompletableDeferred<PreparedIndexedReferences>()
+        val existing: kotlinx.coroutines.CompletableDeferred<PreparedIndexedReferences>? =
+            synchronized(preparedIndexedRefLock) {
+                for (i in preparedIndexedRefCache.indices) {
+                    val entry = preparedIndexedRefCache[i]
+                    if (entry.timeline === indexedTimeline) {
+                        if (i != preparedIndexedRefCache.lastIndex) {
+                            preparedIndexedRefCache.removeAt(i)
+                            preparedIndexedRefCache.add(entry)
+                        }
+                        return entry.prepared
+                    }
+                }
+                for (i in preparedIndexedRefInFlight.indices) {
+                    val pair = preparedIndexedRefInFlight[i]
+                    if (pair.first === indexedTimeline) {
+                        return@synchronized pair.second
+                    }
+                }
+                preparedIndexedRefInFlight.add(indexedTimeline to owned)
+                null
+            }
+
+        if (existing != null) {
+            return try {
+                existing.await()
+            } catch (cancel: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                prepareIndexedReferences(indexedTimeline)
+            }
+        }
+
+        try {
+            val profiles = indexedTimeline.tracks.map(::buildReferenceProfile)
+            val allEligible = profiles.filter { profile ->
+                profile.fullDialogueCandidate &&
+                    profile.cueCount >= MIN_FULL_DIALOGUE_CUES &&
+                    profile.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
+            }
+            val preferred = allEligible.filter { it.fullDialogue }
+            val forced = allEligible.filter { isForcedReferenceTrack(it.track) }
+            val (rawRefs, rawForced) = if (preferred.isNotEmpty()) {
+                orderReferenceProfiles(preferred).map { it.track.copy(cues = it.track.cues.toList()) } to
+                    orderReferenceProfiles(forced).map { it.track.copy(cues = it.track.cues.toList()) }
+            } else {
+                orderReferenceProfiles(forced).map { it.track.copy(cues = it.track.cues.toList()) } to emptyList()
+            }
+            val rawCatalog = (rawRefs + rawForced).distinctBy { it.key }
+            val activityCache = mutableMapOf<String, AutoSyncTimelineRetimer.PreparedActivity?>()
+            val (referenceTracks, forcedFallbackTracks) = filterOutliersAndDeduplicate(
+                referenceTracks = rawRefs,
+                forcedFallbackTracks = rawForced,
+                activityCache = activityCache,
+            )
+            val prepared = PreparedIndexedReferences(
+                referenceTracks = referenceTracks,
+                forcedFallbackTracks = forcedFallbackTracks,
+                rawCatalogTracks = rawCatalog,
+                activityCache = activityCache,
+            )
+            synchronized(preparedIndexedRefLock) {
+                preparedIndexedRefCache.removeAll { it.timeline === indexedTimeline }
+                if (preparedIndexedRefCache.size >= 2) preparedIndexedRefCache.removeAt(0)
+                preparedIndexedRefCache.add(PreparedIndexedRefEntry(indexedTimeline, prepared))
+            }
+            owned.complete(prepared)
+            return prepared
+        } finally {
+            synchronized(preparedIndexedRefLock) {
+                preparedIndexedRefInFlight.removeAll { it.second === owned }
+            }
+            owned.cancel()
+        }
+    }
+
+    private suspend fun filterOutliersAndDeduplicate(
+        referenceTracks: List<ReferenceTrack>,
+        forcedFallbackTracks: List<ReferenceTrack>,
+        activityCache: MutableMap<String, AutoSyncTimelineRetimer.PreparedActivity?>,
+    ): Pair<List<ReferenceTrack>, List<ReferenceTrack>> {
+        var refs = referenceTracks
+        if (refs.size >= 3) {
+            val consistencyStarted = autoSyncElapsedRealtimeMs()
+            val consistencyContext = currentCoroutineContext()
+            val checkedTracks = refs.take(AutoSyncReferenceConsistency.MAX_CHECKED_REFERENCES)
+            val outliers = withContext(autoSyncCpuDispatcher) {
+                AutoSyncReferenceConsistency.findOutliers(
+                    references = checkedTracks.mapNotNull { track ->
+                        preparedReferenceActivity(track, activityCache)?.let {
+                            AutoSyncReferenceConsistency.Reference(
+                                key = track.key,
+                                activity = it,
+                                cueCount = track.cues.size,
+                            )
+                        }
+                    },
+                    cancellationCheck = { consistencyContext.ensureActive() },
+                )
+            }
+            AutoSyncDebugLog.info {
+                "REFERENCE_CONSISTENCY references=${refs.size} " +
+                    "dropped=${outliers.sorted().joinToString(",").ifEmpty { "<none>" }} " +
+                    "time=${autoSyncElapsedRealtimeMs() - consistencyStarted}ms"
+            }
+            if (outliers.isNotEmpty()) {
+                refs = refs.filterNot { it.key in outliers }
+            }
+        }
+        return deduplicateReferenceTracks(refs) to deduplicateReferenceTracks(forcedFallbackTracks)
+    }
 
     private val subtitleLoadTraceLock = SynchronizedObject()
     private val subtitleLoadTraces = mutableMapOf<String, SubtitleLoadTrace>()
@@ -556,8 +695,12 @@ internal object AutomaticSubtitleSync {
 
             var referenceTracks: List<ReferenceTrack> = emptyList()
             var forcedFallbackTracks: List<ReferenceTrack> = emptyList()
+            var rawReferenceCatalog: List<ReferenceTrack> = emptyList()
             var referenceSource: AutoSyncReferenceSource? = null
             var hadEligibleReferencesBeforeExclusion = false
+            var referenceActivityCache =
+                mutableMapOf<String, AutoSyncTimelineRetimer.PreparedActivity?>()
+            var usedPreparedIndexedReferences = false
 
             AutoSyncDebugLog.section { "INDEXED EMBEDDED REFERENCE" }
             if (
@@ -569,50 +712,66 @@ internal object AutomaticSubtitleSync {
                         "requests=${indexedTimeline.rangeRequests} bytes=${indexedTimeline.bytesDownloaded} " +
                         "load=${indexedTimeline.loadMs}ms"
                 }
-                val profiles = indexedTimeline.tracks.map(::buildReferenceProfile)
-                if (AutoSyncDebugLog.ENABLED) {
-                    profiles.forEachIndexed { index, profile ->
-                        val track = profile.track
-                        AutoSyncDebugLog.info {
-                            "indexed[$index] track=${track.key} lang=${track.language ?: "<unknown>"} " +
-                                "label=${track.label ?: "<none>"} selectionFlags=${track.selectionFlags} " +
-                                "roleFlags=${track.roleFlags} cues=${profile.cueCount} " +
-                                "span=${profile.spanMs}ms density=${fmt(profile.densityPerMinute)}/min " +
-                                "fullDialogue=${profile.fullDialogue}"
-                        }
+                if (excludedReferenceKeys.isEmpty() && indexedTimeline.tracks.isNotEmpty()) {
+                    val preparedIndexed = prepareIndexedReferences(indexedTimeline)
+                    referenceTracks = preparedIndexed.referenceTracks
+                    forcedFallbackTracks = preparedIndexed.forcedFallbackTracks
+                    rawReferenceCatalog = preparedIndexed.rawCatalogTracks
+                    referenceActivityCache = preparedIndexed.activityCache
+                    usedPreparedIndexedReferences = referenceTracks.isNotEmpty()
+                    if (requiredReferenceSource == AutoSyncReferenceSource.INDEXED) {
+                        hadEligibleReferencesBeforeExclusion = rawReferenceCatalog.isNotEmpty()
                     }
-                }
-                val allEligibleProfiles = profiles.filter { profile ->
-                    profile.fullDialogueCandidate &&
-                        profile.cueCount >= MIN_FULL_DIALOGUE_CUES &&
-                        profile.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
-                }
-                if (requiredReferenceSource == AutoSyncReferenceSource.INDEXED) {
-                    hadEligibleReferencesBeforeExclusion = allEligibleProfiles.isNotEmpty()
-                }
-                val eligibleProfiles = allEligibleProfiles.filterNot { profile ->
-                    profile.track.key in excludedReferenceKeys
-                }
-                val preferredProfiles =
-                    eligibleProfiles.filter { profile -> profile.fullDialogue }
-                val forcedProfiles =
-                    eligibleProfiles.filter { profile -> isForcedReferenceTrack(profile.track) }
-                if (preferredProfiles.isNotEmpty()) {
-                    referenceTracks = orderReferenceProfiles(preferredProfiles)
-                        .map { it.track.copy(cues = it.track.cues.toList()) }
-                    forcedFallbackTracks = orderReferenceProfiles(forcedProfiles)
-                        .map { it.track.copy(cues = it.track.cues.toList()) }
-                } else {
-                    referenceTracks = orderReferenceProfiles(forcedProfiles)
-                        .map { it.track.copy(cues = it.track.cues.toList()) }
                     if (referenceTracks.isNotEmpty()) {
-                        AutoSyncDebugLog.info {
-                            "using forced-only indexed reference fallback tracks=${referenceTracks.size}"
+                        referenceSource = AutoSyncReferenceSource.INDEXED
+                    }
+                } else {
+                    val profiles = indexedTimeline.tracks.map(::buildReferenceProfile)
+                    if (AutoSyncDebugLog.ENABLED) {
+                        profiles.forEachIndexed { index, profile ->
+                            val track = profile.track
+                            AutoSyncDebugLog.info {
+                                "indexed[$index] track=${track.key} lang=${track.language ?: "<unknown>"} " +
+                                    "label=${track.label ?: "<none>"} selectionFlags=${track.selectionFlags} " +
+                                    "roleFlags=${track.roleFlags} cues=${profile.cueCount} " +
+                                    "span=${profile.spanMs}ms density=${fmt(profile.densityPerMinute)}/min " +
+                                    "fullDialogue=${profile.fullDialogue}"
+                            }
                         }
                     }
-                }
-                if (referenceTracks.isNotEmpty()) {
-                    referenceSource = AutoSyncReferenceSource.INDEXED
+                    val allEligibleProfiles = profiles.filter { profile ->
+                        profile.fullDialogueCandidate &&
+                            profile.cueCount >= MIN_FULL_DIALOGUE_CUES &&
+                            profile.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
+                    }
+                    if (requiredReferenceSource == AutoSyncReferenceSource.INDEXED) {
+                        hadEligibleReferencesBeforeExclusion = allEligibleProfiles.isNotEmpty()
+                    }
+                    val eligibleProfiles = allEligibleProfiles.filterNot { profile ->
+                        profile.track.key in excludedReferenceKeys
+                    }
+                    val preferredProfiles =
+                        eligibleProfiles.filter { profile -> profile.fullDialogue }
+                    val forcedProfiles =
+                        eligibleProfiles.filter { profile -> isForcedReferenceTrack(profile.track) }
+                    if (preferredProfiles.isNotEmpty()) {
+                        referenceTracks = orderReferenceProfiles(preferredProfiles)
+                            .map { it.track.copy(cues = it.track.cues.toList()) }
+                        forcedFallbackTracks = orderReferenceProfiles(forcedProfiles)
+                            .map { it.track.copy(cues = it.track.cues.toList()) }
+                    } else {
+                        referenceTracks = orderReferenceProfiles(forcedProfiles)
+                            .map { it.track.copy(cues = it.track.cues.toList()) }
+                        if (referenceTracks.isNotEmpty()) {
+                            AutoSyncDebugLog.info {
+                                "using forced-only indexed reference fallback tracks=${referenceTracks.size}"
+                            }
+                        }
+                    }
+                    rawReferenceCatalog = (referenceTracks + forcedFallbackTracks).distinctBy { it.key }
+                    if (referenceTracks.isNotEmpty()) {
+                        referenceSource = AutoSyncReferenceSource.INDEXED
+                    }
                 }
             } else if (requiredReferenceSource == AutoSyncReferenceSource.INDEXED) {
                 AutoSyncDebugLog.info {
@@ -704,34 +863,15 @@ internal object AutomaticSubtitleSync {
 
             onReferenceReady()
 
-            val referenceActivityCache =
-                mutableMapOf<String, AutoSyncTimelineRetimer.PreparedActivity?>()
-
-            if (referenceTracks.size >= 3) {
-                val consistencyStarted = autoSyncElapsedRealtimeMs()
-                val consistencyContext = currentCoroutineContext()
-                val outliers = withContext(autoSyncCpuDispatcher) {
-                    AutoSyncReferenceConsistency.findOutliers(
-                        references = referenceTracks.mapNotNull { track ->
-                            preparedReferenceActivity(track, referenceActivityCache)?.let {
-                                AutoSyncReferenceConsistency.Reference(
-                                    key = track.key,
-                                    activity = it,
-                                    cueCount = track.cues.size,
-                                )
-                            }
-                        },
-                        cancellationCheck = { consistencyContext.ensureActive() },
-                    )
-                }
-                AutoSyncDebugLog.info {
-                    "REFERENCE_CONSISTENCY references=${referenceTracks.size} " +
-                        "dropped=${outliers.sorted().joinToString(",").ifEmpty { "<none>" }} " +
-                        "time=${autoSyncElapsedRealtimeMs() - consistencyStarted}ms"
-                }
-                if (outliers.isNotEmpty()) {
-                    referenceTracks = referenceTracks.filterNot { it.key in outliers }
-                }
+            if (!usedPreparedIndexedReferences) {
+                rawReferenceCatalog = (referenceTracks + forcedFallbackTracks).distinctBy { it.key }
+                val filtered = filterOutliersAndDeduplicate(
+                    referenceTracks = referenceTracks,
+                    forcedFallbackTracks = forcedFallbackTracks,
+                    activityCache = referenceActivityCache,
+                )
+                referenceTracks = filtered.first
+                forcedFallbackTracks = filtered.second
             }
 
             // The Nuvio-selected subtitle is usually automatic, so treat it as one timing
@@ -888,6 +1028,16 @@ internal object AutomaticSubtitleSync {
                     return
                 }
 
+                val rankingStarted = autoSyncElapsedRealtimeMs()
+                val initialRankedReferences = withContext(autoSyncCpuDispatcher) {
+                    rankReferenceCandidates(
+                        target = loaded.cues,
+                        referenceTracks = referenceTracks,
+                        preferredReferenceKey = null,
+                    )
+                }
+                val rankingMs = autoSyncElapsedRealtimeMs() - rankingStarted
+
                 val activityPrepStarted = autoSyncElapsedRealtimeMs()
                 val targetActivity = withContext(autoSyncCpuDispatcher) {
                     AutoSyncTimelineRetimer.prepareUnitActivity(loaded.cues)
@@ -898,10 +1048,12 @@ internal object AutomaticSubtitleSync {
                 val preflightResult = if (targetActivity != null) {
                     withContext(autoSyncCpuDispatcher) {
                         AutoSyncDelayPreflight.evaluate(
-                            referenceTracks = referenceTracks,
+                            referenceTracks = initialRankedReferences.map { it.track },
                             target = loaded.cues,
                             referenceActivityCache = referenceActivityCache,
                             preparedTargetActivity = targetActivity,
+                            earlyStopFastDelay = true,
+                            maxUnmatchedReferences = MAX_UNMATCHED_PREFLIGHT_REFERENCES,
                             cancellationCheck = { pipelineContext.ensureActive() },
                         )
                     }
@@ -914,15 +1066,10 @@ internal object AutomaticSubtitleSync {
                 val preflight = preflightResult.best
                 val preflightMs = autoSyncElapsedRealtimeMs() - preflightStarted
 
-                val rankingStarted = autoSyncElapsedRealtimeMs()
-                val rankedReferences = withContext(autoSyncCpuDispatcher) {
-                    rankReferenceCandidates(
-                        target = loaded.cues,
-                        referenceTracks = referenceTracks,
-                        preferredReferenceKey = preflight?.referenceKey,
-                    )
-                }
-                val rankingMs = autoSyncElapsedRealtimeMs() - rankingStarted
+                val rankedReferences = promotePreferredReference(
+                    rankedReferences = initialRankedReferences,
+                    preferredReferenceKey = preflight?.referenceKey,
+                )
 
                 if (AutoSyncDebugLog.ENABLED) {
                     AutoSyncDebugLog.info {
@@ -947,12 +1094,11 @@ internal object AutomaticSubtitleSync {
                         preflight?.referenceKey == ranked.track.key
                     val evidence =
                         preflightResult.evidenceByReferenceKey[ranked.track.key]
-                    val championHint =
-                        preflight?.takeIf { isPreflightChampion }
+                    val validatedHint = evidence?.validatedAlignment
                     queuedPairs += PairHypothesis(
                         family = family,
                         rankedReference = ranked,
-                        preflightHint = evidence?.validatedAlignment?.let { alignment ->
+                        preflightHint = validatedHint?.let { alignment ->
                             AutoSyncDelayPreflight.Match(
                                 referenceKey = ranked.track.key,
                                 alignment = alignment,
@@ -962,7 +1108,7 @@ internal object AutomaticSubtitleSync {
                         preflightChampion = isPreflightChampion,
                         schedulingScore = maxOf(
                             ranked.cheapAffinity,
-                            championHint?.score ?: Double.NEGATIVE_INFINITY,
+                            validatedHint?.score ?: Double.NEGATIVE_INFINITY,
                         ),
                     )
                 }
@@ -998,7 +1144,7 @@ internal object AutomaticSubtitleSync {
                             referenceActivityCache = referenceActivityCache,
                             preflightHint = hypothesis.preflightHint,
                             preflightEvidence = hypothesis.preflightEvidence,
-                            allowPrecomputedDelayFastPath = hypothesis.preflightChampion,
+                            allowPrecomputedDelayFastPath = hypothesis.preflightHint != null,
                             preparedTargetActivity = hypothesis.family.targetActivity,
                         )
                         CompletedPairEvaluation(
@@ -1471,8 +1617,8 @@ internal object AutomaticSubtitleSync {
                 AutoSyncDebugLog.warn { "winning reference source was unavailable" }
                 return@supervisorScope null
             }
-            val referenceCatalog = (referenceTracks + forcedFallbackTracks)
-                .distinctBy { it.key }
+            val referenceCatalog =
+                if (rawReferenceCatalog.isNotEmpty()) rawReferenceCatalog else (referenceTracks + forcedFallbackTracks).distinctBy { it.key }
             val equivalentReferenceKeys = equivalentReferenceKeysFor(
                 referenceTracks = referenceCatalog,
                 referenceKey = memberMatch.track.key,
@@ -1701,18 +1847,40 @@ internal object AutomaticSubtitleSync {
         )
     }
 
-    private fun rankReferenceCandidates(
-        target: List<SubtitleSyncCue>,
+    private fun deduplicateReferenceTracks(
         referenceTracks: List<ReferenceTrack>,
-        preferredReferenceKey: String? = null,
-    ): List<RankedReferenceCandidate> =
-        groupEquivalentReferenceTimelines(referenceTracks)
+    ): List<ReferenceTrack> {
+        if (referenceTracks.size <= 1) return referenceTracks
+        return groupEquivalentReferenceTimelines(referenceTracks)
             .mapNotNull { group ->
                 group.members.minWithOrNull(
                     compareBy<ReferenceTrack> { isSdhReferenceTrack(it) }
                         .thenBy { it.key },
                 )
             }
+    }
+
+    private fun promotePreferredReference(
+        rankedReferences: List<RankedReferenceCandidate>,
+        preferredReferenceKey: String?,
+    ): List<RankedReferenceCandidate> {
+        if (preferredReferenceKey == null || rankedReferences.size <= 1) return rankedReferences
+        val idx = rankedReferences.indexOfFirst { it.track.key == preferredReferenceKey }
+        if (idx <= 0) return rankedReferences
+        val out = ArrayList<RankedReferenceCandidate>(rankedReferences.size)
+        out += rankedReferences[idx]
+        for (i in rankedReferences.indices) {
+            if (i != idx) out += rankedReferences[i]
+        }
+        return out
+    }
+
+    private fun rankReferenceCandidates(
+        target: List<SubtitleSyncCue>,
+        referenceTracks: List<ReferenceTrack>,
+        preferredReferenceKey: String? = null,
+    ): List<RankedReferenceCandidate> =
+        referenceTracks
             .map { track ->
                 RankedReferenceCandidate(
                     track = track,
@@ -2321,7 +2489,7 @@ internal object AutomaticSubtitleSync {
     private fun normalizedCueText(text: String): String =
         text.replace('\r', ' ')
             .replace('\n', ' ')
-            .replace(Regex("\\s+"), " ")
+            .replace(cueWhitespaceRegex, " ")
             .trim()
             .lowercase()
 

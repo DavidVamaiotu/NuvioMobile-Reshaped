@@ -13,7 +13,7 @@ import kotlin.math.max
  * are grouped first, so correlated copies cannot outvote an independent track.
  */
 internal object AutoSyncReferenceConsistency {
-    private const val MAX_CHECKED_REFERENCES = 8
+    internal const val MAX_CHECKED_REFERENCES = 8
     private const val MAX_CHECKED_SOURCES = 6
     private const val SAME_SOURCE_MIN_OVERLAP = 0.90
     private const val MAX_AGREEING_OFFSET_MS = 1_000.0

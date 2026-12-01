@@ -33,6 +33,7 @@ internal interface AutoSyncMpvPlatform {
     suspend fun writeSubtitleFile(fileName: String, stalePrefix: String, content: String): String?
     fun showMessage(text: String)
     fun showMessage(kind: AutoSyncBubbleKind, text: String) = showMessage(text)
+    fun dismissWorking() = Unit
 }
 
 internal class AutoSyncMpvCoordinator(
@@ -86,6 +87,7 @@ internal class AutoSyncMpvCoordinator(
         retryContext = null
         appliedDelayMs = null
         _retryState.value = AutoSyncRetryUiState()
+        platform.dismissWorking()
     }
 
     fun onManualSubtitleDelayChanged(delayMs: Int) {

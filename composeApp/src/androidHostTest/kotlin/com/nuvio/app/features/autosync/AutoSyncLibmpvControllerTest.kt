@@ -1,6 +1,8 @@
 package com.nuvio.app.features.autosync
 
 import android.app.Application
+import com.nuvio.app.features.autosync.bubble.AutoSyncBubbleKind
+import com.nuvio.app.features.autosync.bubble.AutoSyncBubbleToasts
 import com.nuvio.app.features.player.PlayerEngineController
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.reshaped.livetv.LiveTvPlaybackRegistry
@@ -84,6 +86,38 @@ class AutoSyncLibmpvControllerTest {
         ), calls)
         assertFalse((controller as AutoSyncPlayerController).autoSyncRetryState.value.available)
         coordinator.dispose()
+    }
+
+    @Test
+    fun cancellingOrClearingSubtitleDismissesActiveWorkingBubble() = runTest {
+        AutoSyncBubbleToasts.installPersistence(load = { true }, save = {})
+        AutoSyncBubbleToasts.attachHost()
+        try {
+            val calls = mutableListOf<Pair<String, Any?>>()
+            val coordinator = LibmpvAutoSyncCoordinator(
+                context = RuntimeEnvironment.getApplication(),
+                scope = this,
+                sourceUrl = "https://stream.example/movie.mkv",
+                sourceHeaders = emptyMap(),
+                getSubtitleHeaders = { emptyMap() },
+                getPreferredLanguage = { "ms" },
+            )
+            val controller = coordinator.wrap(recordingController(calls)) { _, _ -> }
+            AutoSyncBubbleToasts.post(AutoSyncBubbleKind.Working, "Auto Sync • Analyzing…")
+            assertEquals(AutoSyncBubbleKind.Working, AutoSyncBubbleToasts.current.value?.kind)
+
+            controller.clearExternalSubtitle()
+            assertNull(AutoSyncBubbleToasts.current.value)
+
+            AutoSyncBubbleToasts.post(AutoSyncBubbleKind.Working, "Auto Sync • Analyzing…")
+            controller.selectSubtitleTrack(1)
+            assertNull(AutoSyncBubbleToasts.current.value)
+
+            coordinator.dispose()
+        } finally {
+            AutoSyncBubbleToasts.detachHost()
+            AutoSyncBubbleToasts.setEnabled(false)
+        }
     }
 
     private fun recordingController(calls: MutableList<Pair<String, Any?>>): PlayerEngineController =

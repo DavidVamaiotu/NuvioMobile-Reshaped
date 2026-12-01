@@ -17,6 +17,8 @@ import androidx.media3.extractor.text.CuesWithTiming
 import com.nuvio.app.features.addons.httpGetTextWithHeaders
 import com.nuvio.app.features.autosync.AutoSyncSyncedSubtitle
 import com.nuvio.app.features.autosync.bubble.AutoSyncBubbleKind
+import com.nuvio.app.features.autosync.bubble.AutoSyncBubbleToasts
+import com.nuvio.app.features.autosync.bubble.dismissAutoSyncWorkingMessage
 import com.nuvio.app.features.autosync.bubble.showAutoSyncMessage
 import com.nuvio.app.features.player.AudioSyncSettings
 import com.nuvio.app.features.player.SidecarSubtitleController
@@ -84,6 +86,12 @@ internal class AudioSyncFallback(
     private var appliedModel: SubtitleSyncModel? = null
     private var ticker: Job? = null
     private var takeOverJob: Job? = null
+    @Volatile
+    private var lockConfirmed = false
+    @Volatile
+    private var spinnerSettled = false
+    private var provisionalShownMs = 0L
+    private var unmatchedPlayedMs = 0L
 
     private val trackListener = object : Player.Listener {
         override fun onTracksChanged(tracks: Tracks) {
@@ -154,17 +162,24 @@ internal class AudioSyncFallback(
         stop()
     }
 
+    /** True when audio fallback is enabled and ready to take over from AutoSync. */
+    fun canTakeOver(): Boolean = AudioSyncSettings.fallbackEnabled.value && controller.enabled
+
     /**
      * AutoSync kept [url]'s original timing, shown by the sidecar: sync it to the audio instead.
      * Waits briefly for the sidecar's cues, as AutoSync does before applying its own result.
      * Returns false when the fallback is off, so AutoSync reports the failure itself.
      */
     fun takeOver(url: String): Boolean {
-        if (!AudioSyncSettings.fallbackEnabled.value || !controller.enabled) {
+        if (!canTakeOver()) {
             disarm()
             return false
         }
         takeOverJob?.cancel()
+        lockConfirmed = false
+        spinnerSettled = false
+        provisionalShownMs = 0L
+        unmatchedPlayedMs = 0L
         takeOverJob = scope.launch {
             var waitedMs = 0L
             while (sidecar.activeSidecarSubtitleKey == url && sidecar.sidecarTimedCues.isEmpty() && waitedMs < CUES_WAIT_MS) {
@@ -173,7 +188,11 @@ internal class AudioSyncFallback(
             }
             val generation = sidecar.currentGenerationFor(url)
             val cues = sidecar.sidecarTimedCues
-            if (generation == null || cues.isEmpty()) return@launch disarm()
+            if (generation == null || cues.isEmpty()) {
+                dismissAutoSyncWorkingMessage()
+                disarm()
+                return@launch
+            }
             target.set(Target(url, cues, generation))
             appliedModel = null
             startTicker()
@@ -185,6 +204,7 @@ internal class AudioSyncFallback(
 
     /** The user moved to another subtitle or track, or AutoSync starts over. */
     fun stop() {
+        val hadActiveTakeover = takeOverJob != null || target.get() != null
         takeOverJob?.cancel()
         takeOverJob = null
         ticker?.cancel()
@@ -200,8 +220,13 @@ internal class AudioSyncFallback(
             )
         }
         appliedModel = null
+        lockConfirmed = false
+        spinnerSettled = false
+        provisionalShownMs = 0L
+        unmatchedPlayedMs = 0L
         controller.listensBeforeSession = false
         controller.stopSession()
+        if (hadActiveTakeover) dismissAutoSyncWorkingMessage()
     }
 
     fun release() {
@@ -223,6 +248,29 @@ internal class AudioSyncFallback(
                 if (current != null && model !== appliedModel) {
                     appliedModel = model
                     apply(current, model)
+                }
+                if (current != null && target.get() === current) {
+                    if (controller.isModelConfirmed) {
+                        lockConfirmed = true
+                        spinnerSettled = true
+                        if (AutoSyncBubbleToasts.current.value?.kind == AutoSyncBubbleKind.Working) {
+                            dismissAutoSyncWorkingMessage()
+                        }
+                    } else if (!spinnerSettled && player.isPlaying) {
+                        if (model != null) {
+                            provisionalShownMs += TICK_MS
+                            if (provisionalShownMs >= PROVISIONAL_SPINNER_MAX_MS) {
+                                spinnerSettled = true
+                                dismissAutoSyncWorkingMessage()
+                            }
+                        } else {
+                            unmatchedPlayedMs += TICK_MS
+                            if (unmatchedPlayedMs >= UNMATCHED_SPINNER_MAX_MS) {
+                                spinnerSettled = true
+                                dismissAutoSyncWorkingMessage()
+                            }
+                        }
+                    }
                 }
                 delay(TICK_MS)
             }
@@ -263,6 +311,10 @@ internal class AudioSyncFallback(
             AutoSyncSyncedSubtitle.clear()
             target.set(Target(url, cues, generation))
             appliedModel = null
+            lockConfirmed = false
+            spinnerSettled = false
+            provisionalShownMs = 0L
+            unmatchedPlayedMs = 0L
             onSubtitleReplaced(url)
             // The new session adopts the mapping the switch was decided with.
             controller.startSession(url, cues)
@@ -272,16 +324,39 @@ internal class AudioSyncFallback(
     /** Keeps the subtitle list's "Auto synced" chip in step with the audio sync's result. */
     private fun onStatus(status: AudioSyncStatus) {
         when (status) {
-            is AudioSyncStatus.Synced, is AudioSyncStatus.Adjusted ->
+            is AudioSyncStatus.Synced, is AudioSyncStatus.Adjusted -> {
+                lockConfirmed = true
+                spinnerSettled = true
                 target.get()?.let { AutoSyncSyncedSubtitle.mark(it.url) }
-            AudioSyncStatus.Withdrawn -> AutoSyncSyncedSubtitle.clear()
-            else -> Unit
+            }
+            AudioSyncStatus.Withdrawn -> {
+                lockConfirmed = false
+                spinnerSettled = false
+                provisionalShownMs = 0L
+                unmatchedPlayedMs = 0L
+                AutoSyncSyncedSubtitle.clear()
+            }
+            AudioSyncStatus.Unavailable -> {
+                spinnerSettled = true
+                scope.launch { dismissAutoSyncWorkingMessage() }
+                return
+            }
+            else -> {
+                // Once confirmed synced (or once the working spinner was retired), never restart
+                // the bottom loading droplet for background status updates like LiveOnly/ModelDownloading.
+                if (lockConfirmed || spinnerSettled || controller.isModelConfirmed) return
+            }
         }
         toast(status)
     }
 
     private fun toast(status: AudioSyncStatus) {
         scope.launch {
+            if (status.bubbleKind() == AutoSyncBubbleKind.Working &&
+                (lockConfirmed || spinnerSettled || controller.isModelConfirmed)
+            ) {
+                return@launch
+            }
             val message = status.message() ?: return@launch
             showAutoSyncMessage(appContext, status.bubbleKind(), message)
         }
@@ -291,6 +366,10 @@ internal class AudioSyncFallback(
         private const val TICK_MS = 250L
         private const val CUES_WAIT_MS = 5_000L
         private const val CUES_POLL_MS = 50L
+        /** Retire the bottom loading bubble once a provisional estimate has been playing cleanly. */
+        private const val PROVISIONAL_SPINNER_MAX_MS = 25_000L
+        /** Stop showing the spinning droplet after a minute without a match; keep listening quietly. */
+        private const val UNMATCHED_SPINNER_MAX_MS = 60_000L
 
         /** Registers settings persistence, the speech model and the log. Call once at app start. */
         fun initialize(context: Context) {
@@ -374,7 +453,9 @@ internal object AudioSyncTaps {
 }
 
 private suspend fun AudioSyncStatus.message(): String? = when (this) {
-    AudioSyncStatus.Listening -> null // AutoSync's takeover toast already said so
+    AudioSyncStatus.Listening,
+    AudioSyncStatus.Unavailable,
+    -> null // AutoSync's takeover toast already said so; Unavailable dismisses quietly
     AudioSyncStatus.Withdrawn -> getString(Res.string.player_audio_sync_withdrawn)
     is AudioSyncStatus.ModelDownloading -> getString(Res.string.player_audio_sync_model_downloading, megabytes)
     is AudioSyncStatus.ModelNeedsWifi -> getString(Res.string.player_audio_sync_model_needs_wifi, megabytes)

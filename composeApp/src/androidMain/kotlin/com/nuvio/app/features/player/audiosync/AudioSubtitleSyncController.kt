@@ -79,6 +79,16 @@ internal class AudioSubtitleSyncController(
         /** Recognition locked and keeps the mapping current; speech detection only listens. */
         @Volatile
         var maintainedByRecognition = false
+
+        /** English reference URLs already queued for bridging in this session. */
+        val attemptedReferenceUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        /** Number of English references successfully bridged to this session's subtitle. */
+        val bridgedReferenceCount = AtomicInteger(0)
+
+        /** True when this session's target subtitle is itself English (no bridge needed). */
+        @Volatile
+        var isEnglishTarget = false
     }
 
     /** An addon or stream subtitle: an English reference, or an alternative to the chosen one. */
@@ -102,7 +112,8 @@ internal class AudioSubtitleSyncController(
 
     /** Parsed dialogue of reference subtitles by url; empty list = failed. */
     private val parsedReferences = ConcurrentHashMap<String, List<Triple<Long, Long, String>>>()
-    private val pendingReferenceFetches = ConcurrentHashMap.newKeySet<String>()
+    private val pendingReferenceCallbacks =
+        HashMap<String, MutableList<(List<Triple<Long, Long, String>>) -> Unit>>()
 
     @Volatile
     private var asr: AsrSyncEngine? = null
@@ -263,6 +274,9 @@ internal class AudioSubtitleSyncController(
 
     /** The mapping currently applied to the session's subtitle (subtitle time -> media time), if any. */
     fun currentModel(): SubtitleSyncModel? = model.takeIf { enabled && session != null }
+
+    /** True when [currentModel] is confirmed rather than an early provisional estimate. */
+    val isModelConfirmed: Boolean get() = enabled && session != null && model != null && !estimated
 
     /** Extra delay to add to the user's subtitle delay at the current playback position. */
     fun autoDelayMs(): Int {
@@ -566,6 +580,7 @@ internal class AudioSubtitleSyncController(
                 if (track.size < MIN_TRACK_CUES) {
                     SyncLog.i("subtitle $key has only ${track.size} dialogue cues; audio sync skipped")
                     problem = "This subtitle has too few dialogue lines to sync (${track.size})"
+                    notify(AudioSyncStatus.Unavailable)
                     return@execute
                 }
                 createDecoder()
@@ -640,7 +655,14 @@ internal class AudioSubtitleSyncController(
         // Download the likeliest English references now so a later pick is instant.
         englishCandidates().take(PREFETCH_REFERENCES).forEach { fetchReference(it, onReady = null) }
         // Subtitles listed after the pick join the running search.
-        session?.let { current -> if (model == null || estimated) startPool(current) }
+        session?.let { current ->
+            if (model == null || estimated) {
+                startPool(current)
+                if (!current.isEnglishTarget && current.bridgedReferenceCount.get() == 0) {
+                    asr?.let { bridgeReferences(current, it) }
+                }
+            }
+        }
     }
 
     /**
@@ -668,13 +690,15 @@ internal class AudioSubtitleSyncController(
         for (alternative in alternatives) {
             if (!poolRequested.add(alternative.url)) continue
             fetchReference(alternative) { dialogue ->
-                if (pool === active) active.addCandidate(alternative.url, dialogue)
+                if (dialogue.isNotEmpty() && pool === active) active.addCandidate(alternative.url, dialogue)
             }
         }
         // English references the recognised words can pin to the audio.
         englishCandidates().take(MAX_REFERENCES).forEach { reference ->
             if (reference.url != current.key && poolRequested.add(reference.url)) {
-                fetchReference(reference) { dialogue -> if (pool === active) active.addReference(reference.url, dialogue) }
+                fetchReference(reference) { dialogue ->
+                    if (dialogue.isNotEmpty() && pool === active) active.addReference(reference.url, dialogue)
+                }
             }
         }
     }
@@ -815,27 +839,48 @@ internal class AudioSubtitleSyncController(
         }
     }
 
+    /**
+     * Fetches and parses [candidate] at most once, coalescing concurrent callers for the same URL
+     * and always invoking [onReady] on completion (with an empty list on failure) so batch counters
+     * never stall when one subtitle host errors out.
+     */
     private fun fetchReference(candidate: ReferenceCandidate, onReady: ((List<Triple<Long, Long, String>>) -> Unit)?) {
-        parsedReferences[candidate.url]?.let { cached ->
-            if (cached.isNotEmpty()) onReady?.invoke(cached)
+        val cached = synchronized(pendingReferenceCallbacks) {
+            parsedReferences[candidate.url]?.let { return@synchronized it }
+            val inFlight = pendingReferenceCallbacks[candidate.url]
+            if (inFlight != null) {
+                if (onReady != null) inFlight += onReady
+                return
+            }
+            val waiters = mutableListOf<(List<Triple<Long, Long, String>>) -> Unit>()
+            if (onReady != null) waiters += onReady
+            pendingReferenceCallbacks[candidate.url] = waiters
+            null
+        }
+        if (cached != null) {
+            onReady?.invoke(cached)
             return
         }
-        if (!pendingReferenceFetches.add(candidate.url) && onReady == null) return
         try {
             fetchPool.execute {
-                val dialogue = parsedReferences[candidate.url] ?: runCatching {
+                val dialogue = runCatching {
                     val raw = downloadWithRetry(candidate)
                     dialogueOf(parseSidecarTimedCuesRobust(raw, candidate.url).cues)
                 }.getOrElse {
                     SyncLog.w("reference download failed for ${candidate.url}: ${it.message}")
                     emptyList()
                 }
-                parsedReferences[candidate.url] = dialogue
-                pendingReferenceFetches.remove(candidate.url)
-                if (dialogue.isNotEmpty()) onReady?.invoke(dialogue)
+                val waiters = synchronized(pendingReferenceCallbacks) {
+                    parsedReferences[candidate.url] = dialogue
+                    pendingReferenceCallbacks.remove(candidate.url).orEmpty()
+                }
+                waiters.forEach { callback -> runCatching { callback(dialogue) } }
             }
         } catch (_: Exception) {
-            // Released.
+            val waiters = synchronized(pendingReferenceCallbacks) {
+                pendingReferenceCallbacks.remove(candidate.url).orEmpty()
+            }
+            waiters.forEach { callback -> runCatching { callback(emptyList()) } }
         }
     }
 
@@ -852,67 +897,81 @@ internal class AudioSubtitleSyncController(
         if (!audioIsForeign()) ensureRecognizer()
         val english = isEnglish(candidates.firstOrNull { it.url == current.key }?.language) ||
             looksEnglish(current.dialogue)
+        current.isEnglishTarget = english
         if (english) {
             referenceStatus = "not needed (subtitle is English)"
             engine.startSession(current.track, listOf(ReferenceSubtitle(current.key, current.dialogue, null)))
             return
         }
         engine.startSession(current.track, emptyList())
-        val references = englishCandidates().take(MAX_REFERENCES)
-        if (references.isEmpty()) {
-            if (fallbackState == FallbackState.Loading) {
-                referenceStatus = "looking up English subtitles…"
-                fallbackListeners += { if (session === current) bridgeReferences(current, engine) }
-                return
-            }
-            SyncLog.i("no English reference subtitle available; recognition idle")
-            referenceStatus = "none available"
-            problem = "No English subtitle found for this title, using speech detection (slower)"
-            noUsableReference = true
-            updateListening()
-            return
-        }
         bridgeReferences(current, engine)
     }
 
     private fun bridgeReferences(current: Session, engine: AsrSyncEngine) {
-        val references = englishCandidates().take(MAX_REFERENCES)
-        if (references.isEmpty()) {
-            referenceStatus = "none available"
-            problem = "No English subtitle found for this title, using speech detection (slower)"
+        if (session !== current || current.isEnglishTarget || current.bridgedReferenceCount.get() > 0) return
+        val remainingBudget = (MAX_EXPANDED_REFERENCES - current.attemptedReferenceUrls.size).coerceAtLeast(0)
+        val batch = if (remainingBudget > 0) {
+            englishCandidates()
+                .filter { it.url !in current.attemptedReferenceUrls }
+                .take(minOf(MAX_REFERENCES, remainingBudget))
+                .filter { current.attemptedReferenceUrls.add(it.url) }
+        } else {
+            emptyList()
+        }
+        if (batch.isEmpty()) {
+            if (current.bridgedReferenceCount.get() > 0) return
+            if (fallbackState == FallbackState.Loading) {
+                referenceStatus = "looking up English subtitles…"
+                fallbackListeners += {
+                    if (session === current && current.bridgedReferenceCount.get() == 0) {
+                        bridgeReferences(current, engine)
+                    }
+                }
+                return
+            }
+            if (current.attemptedReferenceUrls.isEmpty()) {
+                SyncLog.i("no English reference subtitle available; recognition idle")
+                referenceStatus = "none available"
+                problem = "No English subtitle found for this title, using speech detection (slower)"
+            } else {
+                referenceStatus = "none matched your subtitle's timing"
+                problem = "English subtitles don't line up with yours (different release?), using speech detection"
+            }
             noUsableReference = true
             updateListening()
             return
         }
         problem = null
-        referenceStatus = "downloading ${references.size}…"
-        val matched = java.util.concurrent.atomic.AtomicInteger(0)
-        val finished = java.util.concurrent.atomic.AtomicInteger(0)
-        for (candidate in references) {
+        referenceStatus = "downloading ${batch.size}…"
+        val finished = AtomicInteger(0)
+        for (candidate in batch) {
             fetchReference(candidate) { dialogue ->
                 if (session !== current) return@fetchReference
-                val referenceTrack = SubtitleSpeechTrack.fromCues(dialogue)
-                val bridge = SubtitleBridge.align(current.track, referenceTrack)
-                SyncLog.i("reference ${candidate.url}: bridge=$bridge")
-                pool?.addReference(candidate.url, dialogue)
-                if (bridge != null) {
-                    matched.incrementAndGet()
-                    engine.addReference(ReferenceSubtitle(candidate.url, dialogue, bridge))
-                    if (noUsableReference) {
-                        noUsableReference = false
-                        updateListening()
+                if (dialogue.isNotEmpty()) {
+                    val referenceTrack = SubtitleSpeechTrack.fromCues(dialogue)
+                    val bridge = SubtitleBridge.align(current.track, referenceTrack)
+                    SyncLog.i("reference ${candidate.url}: bridge=$bridge")
+                    pool?.addReference(candidate.url, dialogue)
+                    if (bridge != null) {
+                        current.bridgedReferenceCount.incrementAndGet()
+                        engine.addReference(ReferenceSubtitle(candidate.url, dialogue, bridge))
+                        if (noUsableReference) {
+                            noUsableReference = false
+                            updateListening()
+                        }
                     }
                 }
                 val done = finished.incrementAndGet()
+                val matchedTotal = current.bridgedReferenceCount.get()
                 referenceStatus = when {
-                    matched.get() > 0 -> "${matched.get()} of $done matched your subtitle's timing"
-                    done < references.size -> "checking ($done of ${references.size})…"
-                    else -> "none matched your subtitle's timing"
+                    matchedTotal > 0 -> "$matchedTotal of ${current.attemptedReferenceUrls.size} matched your subtitle's timing"
+                    done < batch.size -> "checking ($done of ${batch.size})…"
+                    else -> "checking more references…"
                 }
-                if (done == references.size && matched.get() == 0) {
-                    problem = "English subtitles don't line up with yours (different release?), using speech detection"
-                    noUsableReference = true
-                    updateListening()
+                if (done == batch.size && matchedTotal == 0) {
+                    // Expand to additional English references (including OpenSubtitles fallback)
+                    // instead of giving up after the first 4 candidates fail or come from another cut.
+                    bridgeReferences(current, engine)
                 }
             }
         }
@@ -929,12 +988,12 @@ internal class AudioSubtitleSyncController(
                     if (!AsrModel.isReady(appContext)) {
                         if (!AsrModel.isUnmetered(appContext)) {
                             recognizerStatus = "model not downloaded (Settings › Playback)"
-                            notify(AudioSyncStatus.ModelNeedsWifi(AsrModel.DOWNLOAD_MB))
+                            if (!isModelConfirmed) notify(AudioSyncStatus.ModelNeedsWifi(AsrModel.DOWNLOAD_MB))
                             recognizerUnavailable = true
                             updateListening()
                             return@execute
                         }
-                        notify(AudioSyncStatus.ModelDownloading(AsrModel.DOWNLOAD_MB))
+                        if (!isModelConfirmed) notify(AudioSyncStatus.ModelDownloading(AsrModel.DOWNLOAD_MB))
                         if (!AsrModel.download(appContext)) {
                             SyncLog.w("speech model download failed; using speech detection only")
                             recognizerStatus = "model download failed"
@@ -1113,7 +1172,7 @@ internal class AudioSubtitleSyncController(
         return AudioSyncDecoder(analyzer, liveAnalyzer) { mime ->
             SyncLog.i("look-ahead capture unavailable for $mime; syncing from playback audio instead")
             liveOnly = true
-            if (session != null) notify(AudioSyncStatus.LiveOnly(mime))
+            if (session != null && !isModelConfirmed) notify(AudioSyncStatus.LiveOnly(mime))
         }.also { decoder = it }
     }
 
@@ -1225,11 +1284,12 @@ internal class AudioSubtitleSyncController(
     companion object {
         private const val MIN_TRACK_CUES = 20
         private const val ALIGN_INTERVAL_MS = 8_000L
-        private const val SEARCH_INTERVAL_MS = 3_000L
+        private const val SEARCH_INTERVAL_MS = 2_000L
         private const val DIAGNOSTICS_INTERVAL_MS = 1_000L
         private const val PREFERENCES = "nuvio_audio_sync"
         private const val PREFETCH_REFERENCES = 2
         private const val MAX_REFERENCES = 4
+        private const val MAX_EXPANDED_REFERENCES = 10
         private const val MAX_FALLBACK_REFERENCES = 6
         private const val MAX_ALTERNATIVES = 12
         private const val DOWNLOAD_RETRIES = 3
@@ -1314,6 +1374,9 @@ internal class AudioSubtitleSyncController(
 internal sealed interface AudioSyncStatus {
     /** A subtitle was picked and the audio is being analysed. */
     data object Listening : AudioSyncStatus
+
+    /** This subtitle cannot be audio-synced (e.g. too few dialogue lines). */
+    data object Unavailable : AudioSyncStatus
 
     /** The speech model is being downloaded (once). */
     data class ModelDownloading(val megabytes: Int) : AudioSyncStatus

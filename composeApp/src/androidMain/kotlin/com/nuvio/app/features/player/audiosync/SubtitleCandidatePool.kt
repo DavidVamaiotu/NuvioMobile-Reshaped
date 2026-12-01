@@ -311,8 +311,18 @@ internal class SubtitleCandidatePool(
         private val bibliographic = mapOf(
             "alb" to "sqi", "arm" to "hye", "baq" to "eus", "bur" to "mya", "chi" to "zho", "cze" to "ces",
             "dut" to "nld", "fre" to "fra", "geo" to "kat", "ger" to "deu", "gre" to "ell", "ice" to "isl",
-            "mac" to "mkd", "mao" to "mri", "may" to "msa", "per" to "fas", "rum" to "ron", "mol" to "ron",
+            "mac" to "mkd", "mao" to "mri", "may" to "msa", "zsm" to "msa", "zlm" to "msa",
+            "per" to "fas", "pes" to "fas", "rum" to "ron", "mol" to "ron", "mo" to "ron",
             "slo" to "slk", "tib" to "bod", "wel" to "cym", "scc" to "srp", "scr" to "hrv", "pob" to "por",
+            "in" to "ind", "iw" to "heb", "ji" to "yid",
+        )
+
+        private val nativeLanguageAliases = mapOf(
+            "bahasa melayu" to "msa",
+            "bahasa malaysia" to "msa",
+            "malaysian" to "msa",
+            "melayu" to "msa",
+            "bahasa indonesia" to "ind",
         )
 
         private val languageNames: Map<String, String> by lazy {
@@ -325,13 +335,14 @@ internal class SubtitleCandidatePool(
         /** ISO 639-2/T code for a language code or English name ("ro", "rum", "Romanian" -> "ron"). */
         fun languageKey(language: String?): String? {
             val value = language?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            val name = value.substringBefore('(').trim()
+            nativeLanguageAliases[name]?.let { return it }
             val code = value.split('-', '_', ' ').first()
             bibliographic[code]?.let { return it }
             if (code.length == 2 || code.length == 3) {
                 val iso3 = runCatching { Locale(code).isO3Language }.getOrNull()
                 if (!iso3.isNullOrEmpty()) return bibliographic[iso3] ?: iso3
             }
-            val name = value.substringBefore('(').trim()
             return languageNames[name]
                 ?: languageNames.entries.firstOrNull { it.key.length >= 4 && name.startsWith(it.key) }?.value
                 ?: value

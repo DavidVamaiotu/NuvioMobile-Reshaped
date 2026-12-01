@@ -24,3 +24,8 @@ internal fun showAutoSyncMessage(context: Context, kind: AutoSyncBubbleKind, mes
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
 }
+
+/** Dismisses an active AutoSync loading bubble when a run is cancelled or no longer working. */
+internal fun dismissAutoSyncWorkingMessage() {
+    AutoSyncBubbleToasts.dismissWorking()
+}

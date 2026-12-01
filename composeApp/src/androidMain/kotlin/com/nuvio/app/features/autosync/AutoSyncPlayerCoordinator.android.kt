@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.exoplayer.ExoPlayer
 import com.nuvio.app.features.autosync.bubble.AutoSyncBubbleKind
+import com.nuvio.app.features.autosync.bubble.dismissAutoSyncWorkingMessage
 import com.nuvio.app.features.autosync.bubble.showAutoSyncMessage
 import com.nuvio.app.features.player.PlayerEngineController
 import com.nuvio.app.features.player.PlayerSubtitleUtils
@@ -66,12 +67,33 @@ internal class AutoSyncPlayerCoordinator(
     /**
      * Shows an AutoSync message in the app's language, resolving [message] off the call site: in
      * the glass bubble when it is turned on, else as a toast. [kind] tells the bubble how it ends.
+     * Guarded by [token] so a cancelled or superseded run never posts a stale loading bubble.
      */
-    private fun showToast(kind: AutoSyncBubbleKind, message: suspend () -> String) {
-        scope.launch { showAutoSyncMessage(context, kind, message()) }
+    private fun showToast(
+        token: Long,
+        kind: AutoSyncBubbleKind,
+        message: suspend () -> String,
+    ) {
+        scope.launch {
+            if (token != operationToken) return@launch
+            val text = message()
+            if (token == operationToken) showAutoSyncMessage(context, kind, text)
+        }
     }
 
-    private var libassOperationToken = 0L
+    private fun showRetryToast(
+        retryToken: Long,
+        kind: AutoSyncBubbleKind,
+        message: suspend () -> String,
+    ) {
+        scope.launch {
+            if (retryToken != retryOperationToken) return@launch
+            val text = message()
+            if (retryToken == retryOperationToken) showAutoSyncMessage(context, kind, text)
+        }
+    }
+
+    private var operationToken = 0L
     private var job: Job? = null
     private var selectedBodyJob: Job? = null
     private var retryJob: Job? = null
@@ -135,13 +157,14 @@ internal class AutoSyncPlayerCoordinator(
     }
 
     fun cancel() {
-        libassOperationToken++
+        operationToken++
         audioFallback.stop()
         job?.cancel()
         job = null
         selectedBodyJob?.cancel()
         selectedBodyJob = null
         invalidateRetryContext()
+        dismissAutoSyncWorkingMessage()
     }
 
     /**
@@ -263,7 +286,7 @@ internal class AutoSyncPlayerCoordinator(
                             decision = "REFERENCE RETRY $outcome - current timing kept",
                         )
                     }
-                    showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_retry_none) }
+                    showRetryToast(operationToken, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_retry_none) }
                     return@launch
                 }
 
@@ -284,7 +307,7 @@ internal class AutoSyncPlayerCoordinator(
                             decision = "REFERENCE RETRY unavailable - current timing kept",
                         )
                     }
-                    showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_retry_none) }
+                    showRetryToast(operationToken, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_retry_none) }
                     return@launch
                 }
 
@@ -321,7 +344,7 @@ internal class AutoSyncPlayerCoordinator(
                             decision = "REFERENCE RETRY apply failed - current timing kept",
                         )
                     }
-                    showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
+                    showRetryToast(operationToken, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
                     return@launch
                 }
 
@@ -352,7 +375,7 @@ internal class AutoSyncPlayerCoordinator(
                     )
                 }
                 AutoSyncSyncedSubtitle.mark(snapshot.subtitleUrl)
-                showToast(AutoSyncBubbleKind.Success) { getString(Res.string.autosync_toast_retry_synced) }
+                showRetryToast(operationToken, AutoSyncBubbleKind.Success) { getString(Res.string.autosync_toast_retry_synced) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -372,7 +395,7 @@ internal class AutoSyncPlayerCoordinator(
                     )
                 }
                 if (operationToken == retryOperationToken) {
-                    showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_retry_failed) }
+                    showRetryToast(operationToken, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_retry_failed) }
                 }
             } finally {
                 if (operationToken == retryOperationToken) {
@@ -411,19 +434,20 @@ internal class AutoSyncPlayerCoordinator(
             }
         }
 
-        showToast(AutoSyncBubbleKind.Working) { getString(Res.string.autosync_toast_analyzing) }
+        val token = operationToken
+        showToast(token, AutoSyncBubbleKind.Working) { getString(Res.string.autosync_toast_analyzing) }
 
         val useLibass = getUseLibass()
         val subtitleHeaders = getSubtitleHeaders(url)
         val assHandler = player.getAssHandlerCompat()
         if (useLibass && assHandler != null && PlayerSubtitleUtils.mimeTypeFromUrl(url) == MimeTypes.TEXT_SSA) {
             val language = candidates.firstOrNull { it.url == url }?.language?.takeIf { it.isNotBlank() } ?: getPreferredLanguage()
-            startLibass(libassOperationToken, url, candidateScope, subtitleHeaders, language, assHandler, fallbackAttach)
+            startLibass(token, url, candidateScope, subtitleHeaders, language, assHandler, fallbackAttach)
             return
         }
         if (!sidecar.canAttachAddonSubtitleViaSidecar(url, useLibass)) {
             fallbackAttach(url)
-            showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed_unsupported) }
+            showToast(token, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed_unsupported) }
             return
         }
 
@@ -442,7 +466,7 @@ internal class AutoSyncPlayerCoordinator(
             )
         ) {
             fallbackAttach(url)
-            showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
+            showToast(token, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
             return
         }
 
@@ -558,31 +582,34 @@ internal class AutoSyncPlayerCoordinator(
             }
 
             if (resolved == null) {
+                currentCoroutineContext().ensureActive()
+                if (token != operationToken) return@launch
                 restoreOriginalSubtitleIfSidecarFailed()
                 // Original timing kept: sync it to the audio instead, when AutoSync found nothing
                 // to align to or only a weak match (not when the subtitle itself failed to load).
-                val audioTakesOver =
-                    if (
-                        analysisOutcome != AutoSyncAnalysisOutcome.SUBTITLE_UNAVAILABLE &&
-                        sidecar.activeSidecarSubtitleKey == url
-                    ) {
-                        audioFallback.takeOver(url)
-                    } else {
-                        audioFallback.disarm()
-                        false
-                    }
+                val canAudioTakeOver =
+                    analysisOutcome != AutoSyncAnalysisOutcome.SUBTITLE_UNAVAILABLE &&
+                        sidecar.activeSidecarSubtitleKey == url &&
+                        audioFallback.canTakeOver()
                 if (AutoSyncDebugLog.ENABLED) {
                     AutoSyncDebugLog.finishAndCopy(
                         context = context,
                         decision = "REJECT V2 - original sidecar timing kept",
                     )
                 }
-                showToast(if (audioTakesOver) AutoSyncBubbleKind.Working else AutoSyncBubbleKind.Failure) {
-                    if (audioTakesOver) {
-                        getString(Res.string.autosync_toast_failed_audio_fallback)
-                    } else {
-                        buildAutoSyncFailureToast(analysisOutcome)
+                if (canAudioTakeOver) {
+                    // Show the handoff working message BEFORE starting audio sync so a fast
+                    // remembered/handover Success can never be overwritten by this Working message.
+                    val handoffText = getString(Res.string.autosync_toast_failed_audio_fallback)
+                    if (token != operationToken) return@launch
+                    showAutoSyncMessage(context, AutoSyncBubbleKind.Working, handoffText)
+                    if (!audioFallback.takeOver(url)) {
+                        dismissAutoSyncWorkingMessage()
+                        showToast(token, AutoSyncBubbleKind.Failure) { buildAutoSyncFailureToast(analysisOutcome) }
                     }
+                } else {
+                    audioFallback.disarm()
+                    showToast(token, AutoSyncBubbleKind.Failure) { buildAutoSyncFailureToast(analysisOutcome) }
                 }
                 return@launch
             }
@@ -648,7 +675,7 @@ internal class AutoSyncPlayerCoordinator(
                             },
                     )
                 }
-                showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
+                showToast(token, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
                 return@launch
             }
 
@@ -707,7 +734,7 @@ internal class AutoSyncPlayerCoordinator(
                 invalidateRetryContext()
             }
 
-            showToast(AutoSyncBubbleKind.Success) {
+            showToast(token, AutoSyncBubbleKind.Success) {
                 getString(
                     when {
                         chosenUrl != url -> Res.string.autosync_toast_synced_replaced
@@ -757,7 +784,7 @@ internal class AutoSyncPlayerCoordinator(
                 var resolved = search(ass = true)
                 // The restored subtitle does not fit: look for another one that does.
                 if (
-                    resolved == null && token == libassOperationToken &&
+                    resolved == null && token == operationToken &&
                     candidateScope.searchAfterSelectedFailed(outcome)
                 ) {
                     searchScope = AutoSyncCandidateScope.STARTUP_SEARCH
@@ -766,7 +793,7 @@ internal class AutoSyncPlayerCoordinator(
                 // No ASS/SSA fits: try the other formats, unless the video has nothing to compare with.
                 if (
                     resolved == null && searchScope.usesAlternativeProvider &&
-                    token == libassOperationToken &&
+                    token == operationToken &&
                     outcome != AutoSyncAnalysisOutcome.NO_SUBTITLE_TRACKS &&
                     outcome != AutoSyncAnalysisOutcome.NO_USABLE_REFERENCE &&
                     candidates.any { !isAss(it.url) }
@@ -774,9 +801,9 @@ internal class AutoSyncPlayerCoordinator(
                     resolved = search(ass = false)
                 }
                 currentCoroutineContext().ensureActive()
-                if (token != libassOperationToken) return@launch
+                if (token != operationToken) return@launch
                 if (resolved == null) {
-                    showToast(AutoSyncBubbleKind.Failure) { buildAutoSyncFailureToast(outcome) }
+                    showToast(token, AutoSyncBubbleKind.Failure) { buildAutoSyncFailureToast(outcome) }
                     return@launch
                 }
 
@@ -785,9 +812,9 @@ internal class AutoSyncPlayerCoordinator(
                     // Nuvio's own switch shows the SRT/VTT through the sidecar; retime it there.
                     attach(chosenUrl)
                     if (!applyAutoSyncSidecarTimeline(sidecar, chosenUrl, resolved.timeline)) {
-                        if (token == libassOperationToken) {
+                        if (token == operationToken) {
                             attach(url)
-                            showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
+                            showToast(token, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
                         }
                         return@launch
                     }
@@ -795,7 +822,7 @@ internal class AutoSyncPlayerCoordinator(
                     onSubtitleDelayChanged(0)
                     appliedListener?.invoke(chosenUrl, 0)
                     AutoSyncSyncedSubtitle.mark(chosenUrl)
-                    showToast(AutoSyncBubbleKind.Success) { getString(Res.string.autosync_toast_synced_replaced) }
+                    showToast(token, AutoSyncBubbleKind.Success) { getString(Res.string.autosync_toast_synced_replaced) }
                     return@launch
                 }
                 val tolerance = AutoSyncPreferencesRepository.syncToleranceMs.value
@@ -810,11 +837,11 @@ internal class AutoSyncPlayerCoordinator(
                     val retimed = withContext(autoSyncCpuDispatcher) {
                         AutoSyncSubtitleTextRetimer.retime(body, resolved.timeline)
                     } ?: run {
-                        showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
+                        showToast(token, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
                         return@launch
                     }
                     currentCoroutineContext().ensureActive()
-                    if (token != libassOperationToken) return@launch
+                    if (token != operationToken) return@launch
                     val trackId = addonSubtitleTrackId(chosenUrl)
                     if (chosenUrl == url) {
                         AutoSyncLibassSubtitles.apply(assHandler, trackId, retimed)
@@ -827,11 +854,11 @@ internal class AutoSyncPlayerCoordinator(
                 onSubtitleDelayChanged(0)
                 appliedListener?.invoke(chosenUrl, 0)
                 AutoSyncSyncedSubtitle.mark(chosenUrl)
-                showToast(AutoSyncBubbleKind.Success) { getString(Res.string.autosync_toast_synced) }
+                showToast(token, AutoSyncBubbleKind.Success) { getString(Res.string.autosync_toast_synced) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                if (token == libassOperationToken) showToast(AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
+                if (token == operationToken) showToast(token, AutoSyncBubbleKind.Failure) { getString(Res.string.autosync_toast_failed) }
             }
         }
     }
